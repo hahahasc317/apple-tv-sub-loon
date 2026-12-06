@@ -1,0 +1,81 @@
+name: Sync Apple TV Subtitles for Loon
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Loon plugin
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+          (async () => {
+            const [stRes, qxRes] = await Promise.all([
+              fetch("https://raw.githubusercontent.com/rexchen1803/apple-video-subtitles/main/stash/apple-video-subtitles.stoverride"),
+              fetch("https://raw.githubusercontent.com/rexchen1803/apple-video-subtitles/main/quantumultx/apple-video-subtitles.snippet"),
+            ]);
+            if (!stRes.ok || !qxRes.ok) throw new Error(`Fetch failed: ${stRes.status} / ${qxRes.status}`);
+
+            const st = await stRes.text();
+            const qx = await qxRes.text();
+            const desc = (st.match(/^desc:\s*(.+)$/m)?.[1] || "Apple TV 中文字幕").trim();
+            const qxUtsUrl = qx.match(/uts-api\\\.itunes\\\.apple\\\.com[^\n]+?(https:\/\/\S+)/)?.[1];
+            if (!qxUtsUrl) throw new Error("UTS script not found");
+
+            const providers = {};
+            const provSec = st.split(/^script-providers:\s*$/m)[1] || "";
+            for (const m of provSec.matchAll(/^\s*([A-Za-z0-9_.-]+):\s*\n\s*url:\s*(\S+)/gm)) {
+              providers[m[1]] = m[2];
+            }
+
+            const scriptSec = st.match(/  script:\n([\s\S]*?)^script-providers:/m)?.[1] || "";
+            const blocks = ("\n" + scriptSec).split(/\n    - match:/).slice(1);
+
+            const lines = [
+              "#!name = Apple TV 中文字幕 (Loon 自动同步)",
+              `#!desc = ${desc}`,
+              "#!author = rexchen1803",
+              "#!system = iOS,iPadOS,tvOS,macOS",
+              "",
+              "[Script]",
+              `http-response ^https:\\/\\/uts-api\\.itunes\\.apple\\.com\\/uts\\/(?:v1|v2|v3)\\/ script-path=${qxUtsUrl}, requires-body=1, timeout=30, tag=AppleTV.UTS.Redirect`,
+            ];
+
+            for (const b of blocks) {
+              const matchRe = b.match(/^\s*'([^']+)'/)?.[1];
+              const name = b.match(/name:\s*(\S+)/)?.[1];
+              const type = b.match(/type:\s*(\S+)/)?.[1];
+              const reqBody = b.match(/require-body:\s*(\S+)/)?.[1] === "true";
+              const url = name && providers[name];
+              if (!matchRe || !name || !url || type !== "request") continue;
+              lines.push(`http-request ${matchRe} script-path=${url}${reqBody ? ", requires-body=1" : ""}, timeout=30, tag=${name}`);
+            }
+
+            const hostnames =
+              qx.match(/^hostname\s*=\s*(.+)$/m)?.[1]?.trim() ||
+              "hls-amt.itunes.apple.com, uts-api.itunes.apple.com, vod-ap-amt.tv.apple.com, vod-fa-amt.tv.apple.com, vod-ak-amt.tv.apple.com";
+
+            lines.push("", "[MITM]", `hostname = ${hostnames}`, "");
+            fs.writeFileSync("apple-video-subtitles.loon.plugin", lines.join("\n"), "utf8");
+            console.log("Generated lines:", lines.length);
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apple-video-subtitles.loon.plugin
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync apple-video-subtitles for Loon"
+            git push
+          fi
